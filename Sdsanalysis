@@ -1,0 +1,301 @@
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.signal import find_peaks
+from scipy.interpolate import interp1d
+import sys
+import os
+import tkinter as tk
+from tkinter import filedialog
+
+# ==========================================
+#  【解析設定】 (v15の「黄金比」設定を復刻)
+# ==========================================
+STANDARDS = [180, 130, 100, 75, 63, 48, 35, 28, 17, 10]
+
+# v15の設定値 (v16以降の厳格化を撤回)
+BINARY_THRESHOLD = 20    # 明るさ閾値
+MIN_BAND_AREA = 50       # 面積閾値 (v16の80から戻しました)
+PEAK_PROMINENCE = 500    # ピーク検出感度
+
+# 画像カット範囲
+IGNORE_TOP_PERCENT = 12
+IGNORE_BOTTOM_PERCENT = 18
+IGNORE_SIDE_PERCENT = 2
+MIN_LANE_WIDTH_RATIO = 25 
+# ==========================================
+
+# --- 日本語パス対応関数 (文字化けエラー防止) ---
+def imread_jp(filename, flags=cv2.IMREAD_COLOR):
+    try:
+        n = np.fromfile(filename, np.uint8)
+        img = cv2.imdecode(n, flags)
+        return img
+    except Exception as e:
+        return None
+
+def imwrite_jp(filename, img, params=None):
+    try:
+        ext = os.path.splitext(filename)[1]
+        result, n = cv2.imencode(ext, img, params)
+        if result:
+            with open(filename, mode='w+b') as f:
+                n.tofile(f)
+            return True
+        return False
+    except Exception as e:
+        return False
+
+# --- 共通関数 ---
+def select_image_file():
+    root = tk.Tk()
+    root.withdraw()
+    file_path = filedialog.askopenfilename(
+        title="Select SDS-PAGE Image",
+        filetypes=[("Image Files", "*.jpg;*.jpeg;*.png;*.bmp;*.tif")]
+    )
+    root.destroy()
+    return file_path
+
+def order_points(pts):
+    pts = np.array(pts, dtype="float32")
+    y_sorted = pts[np.argsort(pts[:, 1])]
+    top_points = y_sorted[:2]
+    bottom_points = y_sorted[2:]
+    if top_points[0][0] < top_points[1][0]: tl, tr = top_points[0], top_points[1]
+    else: tl, tr = top_points[1], top_points[0]
+    if bottom_points[0][0] < bottom_points[1][0]: bl, br = bottom_points[0], bottom_points[1]
+    else: bl, br = bottom_points[1], bottom_points[0]
+    return np.array([tl, tr, bl, br], dtype="float32")
+
+def get_coordinates_cv2(image_path):
+    img = imread_jp(image_path)
+    if img is None: return None
+    h, w = img.shape[:2]
+    display_h = 800
+    scale = display_h / h
+    if scale >= 1: scale = 1
+    display_w = int(w * scale)
+    display_img = cv2.resize(img, (display_w, display_h))
+    coords = []
+    window_name = "Click 4 Corners"
+
+    def click_event(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if len(coords) < 4:
+                original_x = int(x / scale)
+                original_y = int(y / scale)
+                coords.append([original_x, original_y])
+                print(f"Click {len(coords)}/4")
+                cv2.circle(display_img, (x, y), 5, (0, 0, 255), -1)
+                cv2.imshow(window_name, display_img)
+
+    cv2.imshow(window_name, display_img)
+    cv2.setMouseCallback(window_name, click_event)
+
+    print("\n--- 座標指定モード ---")
+    print("ウィンドウ上で画像の4隅をクリックしてください。")
+
+    while True:
+        key = cv2.waitKey(1) & 0xFF
+        if len(coords) == 4:
+            cv2.waitKey(500)
+            break
+        if key == 27:
+            print("キャンセルされました。")
+            coords = []
+            break
+        if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+            coords = []
+            break
+            
+    cv2.destroyAllWindows()
+    if len(coords) < 4: return None
+    return coords
+
+def manual_straighten(image, points):
+    src_pts = order_points(points)
+    (tl, tr, bl, br) = src_pts
+    width_top = np.linalg.norm(tr - tl)
+    width_bottom = np.linalg.norm(br - bl)
+    max_width = max(int(width_top), int(width_bottom))
+    height_left = np.linalg.norm(bl - tl)
+    height_right = np.linalg.norm(br - tr)
+    max_height = max(int(height_left), int(height_right))
+    dst_pts = np.float32([[0, 0], [max_width-1, 0], [0, max_height-1], [max_width-1, max_height-1]])
+    M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    return cv2.warpPerspective(image, M, (max_width, max_height))
+
+def snap_to_nearest_peak(calculated_x, x_profile, search_radius):
+    start = max(0, int(calculated_x - search_radius))
+    end = min(len(x_profile), int(calculated_x + search_radius))
+    region = x_profile[start:end]
+    if len(region) == 0: return calculated_x
+    local_peaks, properties = find_peaks(region, distance=5, prominence=100)
+    if len(local_peaks) > 0:
+        best_idx = np.argmax(properties['prominences'])
+        return local_peaks[best_idx] + start
+    return calculated_x
+
+# ==========================================
+#  メイン処理 (v15ロジック完全再現)
+# ==========================================
+def main():
+    print("画像ファイルを選択してください...")
+    img_path = select_image_file()
+    if not img_path:
+        print("ファイルが選択されませんでした。")
+        input("Enterキーを押して終了...")
+        return
+
+    print(f"選択中: {img_path}")
+    
+    click_points = get_coordinates_cv2(img_path)
+    if not click_points:
+        print("座標指定エラー。")
+        input("Enterキーを押して終了...")
+        return
+
+    print("解析を開始します (v15 Logic)...")
+
+    original_img = imread_jp(img_path)
+    img = manual_straighten(original_img, click_points)
+    height, width = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    # ★ここが重要：v15の設定に戻しました (カーネルサイズ小)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 15))
+    
+    gray_inv = 255 - gray
+    cleaned_img = cv2.morphologyEx(gray_inv, cv2.MORPH_TOPHAT, kernel)
+
+    margin_top = int(height * (IGNORE_TOP_PERCENT / 100))
+    margin_bottom = int(height * (IGNORE_BOTTOM_PERCENT / 100))
+    margin_side = int(width * (IGNORE_SIDE_PERCENT / 100))
+    cleaned_img[:margin_top, :] = 0
+    cleaned_img[height-margin_bottom:, :] = 0
+    cleaned_img[:, :margin_side] = 0
+    cleaned_img[:, width-margin_side:] = 0
+
+    _, binary_img = cv2.threshold(cleaned_img, BINARY_THRESHOLD, 255, cv2.THRESH_BINARY)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary_img, connectivity=8)
+    final_img = np.zeros_like(cleaned_img)
+
+    # ★ここが重要：v15のフィルタリングに戻しました (面積のみチェック)
+    for i in range(1, num_labels):
+        area = stats[i, cv2.CC_STAT_AREA]
+        # 横幅やアスペクト比のチェックは行わない（v15仕様）
+        if area >= MIN_BAND_AREA:
+            final_img[labels == i] = cleaned_img[labels == i]
+
+    # レーン検出
+    x_profile = np.sum(final_img, axis=0)
+    min_distance = width // MIN_LANE_WIDTH_RATIO
+    lane_peaks, properties = find_peaks(x_profile, distance=min_distance, height=1000)
+
+    if len(lane_peaks) == 0:
+        print("エラー: レーンが見つかりませんでした。")
+        input("Enterを押して終了")
+        return
+
+    max_idx = np.argmax(properties['peak_heights'])
+    anchor_x = lane_peaks[max_idx]
+
+    if len(lane_peaks) > 1:
+        diffs = np.diff(lane_peaks)
+        estimated_pitch = np.median(diffs)
+    else:
+        estimated_pitch = 50
+
+    # グリッド生成 & 吸着
+    temp_lanes = []
+    curr = anchor_x
+    while curr > margin_side:
+        temp_lanes.append(int(curr))
+        curr -= estimated_pitch
+    curr = anchor_x + estimated_pitch
+    while curr < width - margin_side:
+        temp_lanes.append(int(curr))
+        curr += estimated_pitch
+    temp_lanes = np.sort(np.array(temp_lanes))
+
+    final_lanes = []
+    search_range = int(estimated_pitch * 0.4)
+    for lx in temp_lanes:
+        snapped_x = snap_to_nearest_peak(lx, x_profile, search_range)
+        final_lanes.append(int(snapped_x))
+    valid_lanes = np.array(final_lanes)
+
+    # マーカー解析
+    marker_idx = 0
+    marker_x = valid_lanes[marker_idx]
+    roi = cleaned_img[:, marker_x-15 : marker_x+15]
+    y_profile = np.sum(roi, axis=1)
+    marker_candidates, properties = find_peaks(y_profile, distance=15, prominence=100)
+
+    expected_bands = len(STANDARDS)
+    if len(marker_candidates) > expected_bands:
+        top_indices = np.argsort(properties['prominences'])[-expected_bands:]
+        marker_peaks = np.sort(marker_candidates[top_indices])
+    else:
+        marker_peaks = marker_candidates
+
+    n = min(len(marker_peaks), len(STANDARDS))
+    if n < 3:
+        print("警告: マーカー検出不足")
+        f_interp = lambda x: 0 
+    else:
+        # ★ここが重要：v15の線形補間ロジック
+        log_standards = np.log10(STANDARDS[:n])
+        f_interp = interp1d(marker_peaks[:n], log_standards, kind='linear', fill_value="extrapolate")
+
+    # 描画
+    result_img = img.copy()
+    for i, lx in enumerate(valid_lanes):
+        cv2.line(result_img, (lx, 0), (lx, height), (255, 220, 220), 1)
+        cv2.putText(result_img, str(i), (lx-5, margin_top + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+
+        is_marker = (i == marker_idx)
+        if is_marker:
+            display_peaks = marker_peaks
+            color = (0, 0, 255)
+        else:
+            roi_s = final_img[:, lx-15 : lx+15]
+            y_s = np.sum(roi_s, axis=1)
+            display_peaks, _ = find_peaks(y_s, distance=15, prominence=PEAK_PROMINENCE)
+            color = (0, 255, 0)
+
+        for p in display_peaks:
+            if n > 1: mw = 10 ** f_interp(p)
+            else: mw = 0
+
+            cv2.rectangle(result_img, (lx-15, p-5), (lx+15, p+5), color, 1)
+            
+            # 文字の見やすさはv19の黄色を採用（ロジックには影響しないため）
+            if not is_marker and n > 1:
+                text = f"{mw:.1f}"
+                cv2.putText(result_img, text, (lx+10, p+5), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 2)
+                cv2.putText(result_img, text, (lx+10, p+5), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+            elif is_marker and n > 1:
+                match_idx = np.where(marker_peaks == p)[0]
+                if len(match_idx) > 0 and match_idx[0] < n:
+                    std_mw = STANDARDS[match_idx[0]]
+                    text = f"{std_mw}"
+                    cv2.putText(result_img, text, (lx-35, p+5), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
+
+    cv2.line(result_img, (0, margin_top), (width, margin_top), (0, 255, 255), 1)
+    cv2.line(result_img, (0, height-margin_bottom), (width, height-margin_bottom), (0, 255, 255), 1)
+
+    dir_name, file_name = os.path.split(img_path)
+    name_only, ext = os.path.splitext(file_name)
+    output_path = os.path.join(dir_name, f"{name_only}_result.jpg")
+    
+    if imwrite_jp(output_path, result_img):
+        print(f"\n完了！結果画像を保存しました:\n{output_path}")
+    else:
+        print("\n保存に失敗しました。")
+    
+    input("\nEnterキーを押して終了してください...")
+
+if __name__ == "__main__":
+    main()
